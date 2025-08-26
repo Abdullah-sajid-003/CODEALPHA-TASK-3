@@ -1,0 +1,320 @@
+"""
+AI Music Generation – End‑to‑End with LSTMs
+-------------------------------------------------
+This single file guides you from dataset prep to training and MIDI generation.
+
+Requirements (install first):
+    pip install music21 tensorflow==2.* numpy matplotlib pretty_midi tqdm
+
+Optional for audio rendering from MIDI:
+    - A General MIDI soundfont (e.g., FluidR3_GM.sf2)
+    - pip install pyfluidsynth
+
+Folder layout expected:
+    project/
+      |-- data/                # put your .mid files here (classical, jazz, etc.)
+      |-- runs/                # auto-created for outputs
+      |-- music_lstm.py        # this file
+
+Usage:
+    python music_lstm.py --midi_dir data --epochs 30 --seq_len 64 --temperature 1.0
+
+Tip: Start with a small subset of MIDIs to verify the pipeline, then scale.
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+from pathlib import Path
+from typing import List, Tuple, Dict
+
+import numpy as np
+from tqdm import tqdm
+
+# Suppress TF logs before import
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+import tensorflow as tf
+from tensorflow.keras import layers, models
+
+from music21 import converter, instrument, note, chord, stream
+import pretty_midi
+
+# -----------------------------
+# Utility: Tokenization choices
+# -----------------------------
+# We encode events as strings like:
+#   NOTE_<midi>_<durQL>      e.g., NOTE_60_1.0
+#   CHORD_<m1.m2.m3>_<durQL> e.g., CHORD_60.64.67_1.0
+#   REST_<durQL>             e.g., REST_0.5
+# Using quarterLength for durations preserves rhythm without overcomplicating.
+
+NOTE_RE = re.compile(r"^NOTE_(\d+)_([0-9.]+)$")
+CHORD_RE = re.compile(r"^CHORD_([0-9.]+)_([0-9.]+)$")
+REST_RE = re.compile(r"^REST_([0-9.]+)$")
+
+
+def midi_to_tokens(midi_path: Path) -> List[str]:
+    """Parse a MIDI into a flat sequence of tokens.
+    We use the most active part/track by total note count if multiple are present.
+    """
+    try:
+        score = converter.parse(midi_path)
+    except Exception as e:
+        print(f"[warn] Failed parsing {midi_path}: {e}")
+        return []
+
+    # Try parts; if none, use flat
+    parts = score.parts.stream() if score.parts else [score.flat]
+
+    # Choose the densest part (most notes)
+    best_part = None
+    best_count = -1
+    for p in parts:
+        cnt = len(p.flat.notesAndRests)
+        if cnt > best_count:
+            best_count = cnt
+            best_part = p
+
+    if best_part is None:
+        return []
+
+    tokens: List[str] = []
+    for elem in best_part.flat.notesAndRests:
+        dur = float(elem.quarterLength)
+        if isinstance(elem, note.Note):
+            tokens.append(f"NOTE_{int(elem.pitch.midi)}_{dur}")
+        elif isinstance(elem, chord.Chord):
+            pitches = ".".join(str(int(p.midi)) for p in elem.pitches)
+            tokens.append(f"CHORD_{pitches}_{dur}")
+        else:  # Rest
+            tokens.append(f"REST_{dur}")
+    return tokens
+
+
+def tokens_to_stream(tokens: List[str]) -> stream.Stream:
+    """Reconstruct a music21 stream from tokens."""
+    s = stream.Stream()
+    for tok in tokens:
+        if m := NOTE_RE.match(tok):
+            midi_num = int(m.group(1))
+            dur = float(m.group(2))
+            n = note.Note(midi_num)
+            n.quarterLength = dur
+            s.append(n)
+        elif m := CHORD_RE.match(tok):
+            midis = [int(x) for x in m.group(1).split('.')]
+            dur = float(m.group(2))
+            c = chord.Chord(midis)
+            c.quarterLength = dur
+            s.append(c)
+        elif m := REST_RE.match(tok):
+            dur = float(m.group(1))
+            r = note.Rest()
+            r.quarterLength = dur
+            s.append(r)
+    return s
+
+
+# -----------------------------
+# Dataset Prep
+# -----------------------------
+
+def collect_midi_files(midi_dir: Path) -> List[Path]:
+    exts = {".mid", ".midi"}
+    files = [p for p in midi_dir.rglob("*") if p.suffix.lower() in exts]
+    files.sort()
+    return files
+
+
+def build_corpus(midi_files: List[Path]) -> List[str]:
+    corpus: List[str] = []
+    for p in tqdm(midi_files, desc="Parsing MIDIs"):
+        tokens = midi_to_tokens(p)
+        if tokens:
+            corpus.extend(tokens + ["<EOS>"])  # End-of-song marker
+    return corpus
+
+
+def make_sequences(tokens: List[str], seq_len: int) -> Tuple[np.ndarray, np.ndarray, Dict[str, int], List[str]]:
+    vocab = sorted(set(tokens))
+    stoi = {s: i for i, s in enumerate(vocab)}
+    itos = list(vocab)
+
+    data = np.array([stoi[t] for t in tokens], dtype=np.int32)
+    n_seq = len(data) - seq_len
+    X = np.zeros((n_seq, seq_len), dtype=np.int32)
+    y = np.zeros((n_seq,), dtype=np.int32)
+    for i in range(n_seq):
+        X[i] = data[i : i + seq_len]
+        y[i] = data[i + seq_len]
+    return X, y, stoi, itos
+
+
+# -----------------------------
+# Model
+# -----------------------------
+
+def build_model(vocab_size: int, emb: int = 256, lstm_units: int = 512, seq_len: int = 64) -> tf.keras.Model:
+    inp = layers.Input(shape=(seq_len,), dtype=tf.int32)
+    x = layers.Embedding(vocab_size, emb)(inp)
+    x = layers.LSTM(lstm_units, return_sequences=True)(x)
+    x = layers.Dropout(0.2)(x)
+    x = layers.LSTM(lstm_units)(x)
+    x = layers.Dropout(0.2)(x)
+    out = layers.Dense(vocab_size, activation="softmax")(x)
+    model = models.Model(inp, out)
+    model.compile(
+        optimizer=tf.keras.optimizers.Adam(learning_rate=2e-3),
+        loss="sparse_categorical_crossentropy",
+        metrics=["accuracy"],
+    )
+    return model
+
+
+# -----------------------------
+# Sampling / Generation
+# -----------------------------
+
+def sample_logits(probs: np.ndarray, temperature: float = 1.0) -> int:
+    probs = np.asarray(probs).astype(np.float64)
+    if temperature <= 0:
+        return int(np.argmax(probs))
+    logits = np.log(probs + 1e-9) / temperature
+    exp = np.exp(logits)
+    probs = exp / np.sum(exp)
+    return int(np.random.choice(len(probs), p=probs))
+
+
+def generate_sequence(model: tf.keras.Model, seed: List[int], length: int, temperature: float = 1.0) -> List[int]:
+    seq = seed.copy()
+    for _ in range(length):
+        x = np.array([seq[-len(seed):]], dtype=np.int32)
+        probs = model.predict(x, verbose=0)[0]
+        nxt = sample_logits(probs, temperature)
+        seq.append(nxt)
+        # allow context to grow; keep last len(seed) tokens as context
+    return seq
+
+
+def ints_to_tokens(ints: List[int], itos: List[str]) -> List[str]:
+    return [itos[i] for i in ints]
+
+
+# -----------------------------
+# Save / Render
+# -----------------------------
+
+def save_midi(tokens: List[str], out_path: Path):
+    s = tokens_to_stream(tokens)
+    s.write("midi", fp=str(out_path))
+
+
+def midi_to_wav_with_sf(midi_path: Path, wav_path: Path, soundfont_path: Path):
+    """Render MIDI to WAV using pretty_midi + fluidsynth (requires soundfont)."""
+    pm = pretty_midi.PrettyMIDI(str(midi_path))
+    audio = pm.fluidsynth(sf2_path=str(soundfont_path))
+    import soundfile as sf  # pip install soundfile
+
+    sf.write(str(wav_path), audio, 44100)
+
+
+# -----------------------------
+# Main CLI
+# -----------------------------
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--midi_dir", type=str, default="data")
+    parser.add_argument("--seq_len", type=int, default=64)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--gen_len", type=int, default=800, help="# of tokens to generate")
+    parser.add_argument("--temperature", type=float, default=1.0)
+    parser.add_argument("--run_dir", type=str, default="runs")
+    parser.add_argument("--seed_seconds", type=float, default=8.0, help="Approx seed window in quarter notes")
+    args = parser.parse_args()
+
+    midi_dir = Path(args.midi_dir)
+    run_dir = Path(args.run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    midi_files = collect_midi_files(midi_dir)
+    if not midi_files:
+        print(f"No MIDI files found in {midi_dir}. Please add .mid files.")
+        return
+
+    print(f"Found {len(midi_files)} MIDI files. Building corpus…")
+    tokens = build_corpus(midi_files)
+    print(f"Corpus length (tokens): {len(tokens)} | Vocab size: {len(set(tokens))}")
+
+    X, y, stoi, itos = make_sequences(tokens, seq_len=args.seq_len)
+    print(f"Sequences: {X.shape[0]} | Seq len: {args.seq_len}")
+
+    model = build_model(vocab_size=len(itos), seq_len=args.seq_len)
+    model.summary()
+
+    ckpt_path = run_dir / "model.keras"
+    callbacks = [
+        tf.keras.callbacks.ModelCheckpoint(str(ckpt_path), save_best_only=True, monitor="val_loss"),
+        tf.keras.callbacks.ReduceLROnPlateau(patience=3, factor=0.5, min_lr=1e-5),
+        tf.keras.callbacks.EarlyStopping(patience=8, restore_best_weights=True),
+    ]
+
+    history = model.fit(
+        X,
+        y,
+        validation_split=0.1,
+        epochs=args.epochs,
+        batch_size=args.batch,
+        verbose=2,
+        callbacks=callbacks,
+    )
+
+    # Save vocabulary and training meta
+    (run_dir / "meta.json").write_text(json.dumps({
+        "stoi": stoi,
+        "itos": itos,
+        "seq_len": args.seq_len,
+    }))
+
+    # Choose a seed window from the corpus roughly matching seed_seconds
+    # Convert durations to estimate window length in tokens; we simply pick a random start
+    start = random.randint(0, max(1, X.shape[0] - 1))
+    seed_ints = X[start].tolist()
+
+    print("Generating…")
+    gen_ints = generate_sequence(
+        model,
+        seed=seed_ints,
+        length=args.gen_len,
+        temperature=args.temperature,
+    )
+
+    # Convert ints to tokens; drop the initial seed from output for clarity
+    full_tokens = ints_to_tokens(gen_ints, itos)
+
+    # Stop at first <EOS> after seed if present
+    if "<EOS>" in full_tokens[args.seq_len:]:
+        eos_idx = full_tokens.index("<EOS>", args.seq_len)
+        full_tokens = full_tokens[:eos_idx]
+
+    # Save MIDI
+    midi_out = run_dir / "generated.mid"
+    save_midi(full_tokens[args.seq_len:], midi_out)
+    print(f"Saved generated MIDI to: {midi_out}")
+
+    # Optional: render to WAV if a soundfont path ENV is set
+    sf2 = os.environ.get("GM_SOUNDFONT", "")
+    if sf2 and Path(sf2).exists():
+        wav_out = run_dir / "generated.wav"
+        try:
+            midi_to_wav_with_sf(midi_out, wav_out, Path(sf2))
+            print(f"Rendered WAV to: {wav_out}")
+        except Exception as e:
+            print(f"[warn] WAV rendering failed: {e}")
+
+
+if __name__ == "__main__":
+    main()
